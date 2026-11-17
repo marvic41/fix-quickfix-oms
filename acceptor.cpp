@@ -1,46 +1,49 @@
 // ============================================================================
-// acceptor.cpp  -  the "exchange" side (a simulator) of the FIX demo
+// acceptor.cpp  -  Day 3 version (the simulated exchange)
+//   * Day 3: checks Username/Password on Logon in fromAdmin()
+//   * error handling: failures while processing an order produce a visible
+//     reject (ExecutionReport 150=8, 39=8) instead of silence
+//   * test hook: an order for symbol FAIL triggers the error path
 //
-// What it does:
-//   * listens on the port from acceptor.cfg and accepts the initiator's logon
-//   * receives a NewOrderSingle (35=D) and immediately fills it completely
-//     by sending an ExecutionReport (35=8)
+// Config needed in acceptor.cfg ([SESSION] block):
+//   ExpectedUsername=demo_user
+//   ExpectedPassword=demo_pass
 //
-// What it does NOT do yet (planned for Week 2):
-//   * cancel (35=F) / replace (35=G): QuickFIX answers with a 35=j reject
-//   * partial fills, rejects, duplicate-ClOrdID checks, market prices
-//   * persistent OrderID/ExecID (the counter restarts at 1 on every run)
+// Still NOT handled (Week 2): cancel/replace, partial fills, duplicate
+// ClOrdID check, market prices, persistent OrderID/ExecID.
 // ============================================================================
 
 #include "quickfix/Application.h"
 #include "quickfix/MessageCracker.h"
 #include "quickfix/FileStore.h"
 #include "quickfix/FileLog.h"
-#include "quickfix/SocketAcceptor.h"       // the TCP server engine
+#include "quickfix/SocketAcceptor.h"
 #include "quickfix/SessionSettings.h"
 #include "quickfix/fix44/NewOrderSingle.h"
 #include "quickfix/fix44/ExecutionReport.h"
 #include <iostream>
+#include <stdexcept>
 #include <string>
 
 class ExecApp : public FIX::Application, public FIX::MessageCracker {
-    int id_ = 0;    // used to make OrderID/ExecID. Only QuickFIX's thread(s)
-    const FIX::SessionSettings& settings_;
+    int id_ = 0;                              // source of OrderID / ExecID numbers
+    const FIX::SessionSettings& settings_;    // used by fromAdmin() for credentials
 
 public:
     explicit ExecApp(const FIX::SessionSettings& s) : settings_(s) {}
 
-    // touch it here; with several sessions you would need a lock.
     // ------------------------------------------------------------------
-    // The six FIX::Application callbacks (all called on QuickFIX's threads)
+    // FIX::Application callbacks (all run on QuickFIX threads)
     // ------------------------------------------------------------------
-    void onCreate(const FIX::SessionID&) override {}                       // session object created
+    void onCreate(const FIX::SessionID&) override {}
     void onLogon(const FIX::SessionID& s) override { std::cout << "Logon: " << s << "\n"; }
     void onLogout(const FIX::SessionID& s) override { std::cout << "Logout: " << s << "\n"; }
-    void toAdmin(FIX::Message&, const FIX::SessionID&) override {}         // outgoing Logon/Heartbeat...
-    
-    void fromAdmin(const FIX::Message& message, const FIX::SessionID& sid) override { // incoming Logon/Heartbeat...
-        // Called for every incoming admin message. We only check Logon.
+    void toAdmin(FIX::Message&, const FIX::SessionID&) override {}
+
+    // Day 3: called for every incoming ADMIN message. We only check Logon.
+    // Throwing FIX::RejectLogon makes QuickFIX send a Logout carrying our
+    // text (tag 58) and disconnect. Do NOT swallow this exception.
+    void fromAdmin(const FIX::Message& message, const FIX::SessionID& sid) override {
         FIX::MsgType msgType;
         message.getHeader().getField(msgType);
         if (msgType.getValue() != FIX::MsgType_Logon) return;
@@ -57,82 +60,98 @@ public:
         }
     }
 
-    void toApp(FIX::Message&, const FIX::SessionID&) override {}           // outgoing business message
-    // Incoming business message. crack() reads tag 35 and calls the matching
-    // onMessage() overload. If we have NO overload for that type (for example
-    // a cancel, 35=F), crack() throws UnsupportedMessageType and QuickFIX
-    // sends a BusinessMessageReject (35=j, 380=3) back automatically.
+    void toApp(FIX::Message&, const FIX::SessionID&) override {}
+
+    // Business messages: crack() reads tag 35 and calls the matching onMessage().
+    // A type we do not override (e.g. cancel 35=F) makes crack() throw
+    // UnsupportedMessageType, and QuickFIX answers with a 35=j reject.
     void fromApp(const FIX::Message& m, const FIX::SessionID& s) override { crack(m, s); }
 
     // ------------------------------------------------------------------
-    // 35=D NewOrderSingle arrives here
+    // 35=D NewOrderSingle
     // ------------------------------------------------------------------
     void onMessage(const FIX44::NewOrderSingle& o, const FIX::SessionID& s) override {
-        // Read the fields we need. get() throws FieldNotFound if a tag is missing.
-        FIX::ClOrdID clOrdID;   // 11  client's order id
-        FIX::Symbol symbol;     // 55
-        FIX::Side side;         // 54
-        FIX::OrderQty qty;      // 38
-        FIX::Price price(0);    // 44  optional (a market order has none)
+        // 1) Read the fields. A missing required tag throws FieldNotFound.
+        //    We deliberately do NOT catch it: QuickFIX then sends a Reject
+        //    (35=3) telling the client which tag is missing.
+        FIX::ClOrdID clOrdID;
+        FIX::Symbol symbol;
+        FIX::Side side;
+        FIX::OrderQty qty;
+        FIX::Price price(0);
         o.get(clOrdID);
         o.get(symbol);
         o.get(side);
         o.get(qty);
         if (o.isSetField(FIX::FIELD::Price)) o.get(price);
 
-        // NOTE: toString() contains the invisible SOH separators, so this line
-        // looks "glued together" on screen. The raw log shows the same message.
         std::cout << "Order received: " << o.toString() << "\n";
 
-        // Increment ONCE and reuse the number. (Using ++id_ twice in one
-        // expression gave OrderID and ExecID different values before.)
-        int n = ++id_;
+        // 2) Our own processing. Any unexpected failure here must produce a
+        //    visible answer for the client, never silence.
+        try {
+            // Test hook: send "buy FAIL 10 5" to exercise the error path.
+            if (symbol.getValue() == "FAIL")
+                throw std::runtime_error("simulated failure (test hook)");
 
-        // Build the ExecutionReport. The constructor takes the fields that
-        // FIX 4.4 requires on a report; everything else is added with set().
-        FIX44::ExecutionReport er(
-            FIX::OrderID(std::to_string(n)),                // 37 exchange's order id
-            FIX::ExecID(std::to_string(n)),                 // 17 id of this execution
-            FIX::ExecType(FIX::ExecType_TRADE),             // 150 what just happened: a fill
-            FIX::OrdStatus(FIX::OrdStatus_FILLED),          // 39 state of the order: filled
-            side,                                           // 54
-            FIX::LeavesQty(0),                              // 151 quantity still open
-            FIX::CumQty(qty),                               // 14 total filled
-            FIX::AvgPx(price));                             // 6 average price (0 for a market order: a simulator flaw)
-        er.set(clOrdID);                    // 11 echo the client's id so it can match the fill
-        er.set(symbol);                     // 55
-        er.set(qty);                        // 38
-        er.set(FIX::LastQty(qty));          // 32 quantity of this fill
-        er.set(FIX::LastPx(price));         // 31 price of this fill
+            int n = ++id_;                          // increment ONCE, reuse the number
+            FIX44::ExecutionReport er(
+                FIX::OrderID(std::to_string(n)),    // 37
+                FIX::ExecID(std::to_string(n)),     // 17
+                FIX::ExecType(FIX::ExecType_TRADE), // 150 = F, a fill
+                FIX::OrdStatus(FIX::OrdStatus_FILLED), // 39 = 2
+                side,
+                FIX::LeavesQty(0),                  // 151
+                FIX::CumQty(qty),                   // 14
+                FIX::AvgPx(price));                 // 6
+            er.set(clOrdID);
+            er.set(symbol);
+            er.set(qty);
+            er.set(FIX::LastQty(qty));              // 32
+            er.set(FIX::LastPx(price));             // 31
+            FIX::Session::sendToTarget(er, s);
+        }
+        catch (const std::exception& e) {
+            std::cerr << "Order " << clOrdID.getValue() << " failed: " << e.what() << "\n";
 
-        // The session id 's' tells QuickFIX which session to send on.
-        // It adds 34/49/52/56, the length and the checksum, stores the message,
-        // and writes it to the socket.
-        FIX::Session::sendToTarget(er, s);
+            // Tell the client: ExecutionReport with ExecType=Rejected, OrdStatus=Rejected,
+            // and the reason in Text (58). This sending is itself guarded, because
+            // an exception escaping a catch block would be worse than the first one.
+            try {
+                int n = ++id_;
+                FIX44::ExecutionReport rej(
+                    FIX::OrderID(std::to_string(n)),
+                    FIX::ExecID(std::to_string(n)),
+                    FIX::ExecType(FIX::ExecType_REJECTED),     // 150 = 8
+                    FIX::OrdStatus(FIX::OrdStatus_REJECTED),   // 39 = 8
+                    side,
+                    FIX::LeavesQty(0),
+                    FIX::CumQty(0),
+                    FIX::AvgPx(0));
+                rej.set(clOrdID);
+                rej.set(symbol);
+                rej.set(qty);
+                rej.set(FIX::Text(e.what()));                  // 58
+                FIX::Session::sendToTarget(rej, s);
+            }
+            catch (const std::exception& e2) {
+                std::cerr << "Could not send reject for " << clOrdID.getValue()
+                    << ": " << e2.what() << "\n";
+            }
+        }
     }
 };
 
 int main(int argc, char** argv) {
     try {
-        // 1. Read acceptor.cfg (port, CompIDs, dictionary, store/log folders).
         FIX::SessionSettings settings(argc > 1 ? argv[1] : "acceptor.cfg");
-        //ExecApp app;
-        ExecApp app(settings);
-
-        // 2. Store keeps sequence numbers + sent messages (for resend after a gap).
+        ExecApp app(settings);                      // Day 3: app needs the settings
         FIX::FileStoreFactory store(settings);
-        // 3. Log writes the raw messages and the session events.
         FIX::FileLogFactory log(settings);
-
-        // 4. The server engine: (application, storeFactory, settings, logFactory).
         FIX::SocketAcceptor acceptor(app, store, settings, log);
-
-        // 5. start() returns immediately; QuickFIX's threads accept connections.
         acceptor.start();
         std::cout << "Acceptor running. Press Enter to quit.\n";
-        std::cin.get();             // keeps main() alive until you press Enter
-
-        // 6. Clean shutdown: sends Logout and closes sockets.
+        std::cin.get();
         acceptor.stop();
     }
     catch (std::exception& e) {
