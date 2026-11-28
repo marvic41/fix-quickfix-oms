@@ -1,3 +1,4 @@
 build/
 store_*/
 log_*/
+app_*.log

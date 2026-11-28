@@ -1,7 +1,7 @@
 // ============================================================================
 // initiator.cpp  -  Day 3 version
 //   * interactive console (buy / sell / cancel / orders / quit)
-//   * Day 3: Username/Password added to the Logon in toAdmin()
+//   * Username/Password added to the Logon in toAdmin()
 //   * error handling: sends are wrapped in try/catch, failures are visible
 //
 // Config needed in initiator.cfg ([SESSION] block):
@@ -29,10 +29,18 @@
 #include <stdexcept>
 #include <string>
 
+#include "EventLog.h"
+
 // Replace the invisible SOH separator (0x01) with '|' for display.
 static std::string pretty(std::string s) {
     std::replace(s.begin(), s.end(), '\x01', '|');
     return s;
+}
+
+static std::string num(double v) { 
+    std::ostringstream o; 
+    o << v; 
+    return o.str(); 
 }
 
 // Tag 39 (OrdStatus) -> readable word.
@@ -72,6 +80,7 @@ class ClientApp : public FIX::Application, public FIX::MessageCracker {
 
     // ---- read-only after construction, so no lock needed ----
     const FIX::SessionSettings& settings_;    // used by toAdmin() for credentials
+    EventLog log_;  //{ "app_initiator.log" };
 
     // Called when a send failed: the order must not stay "Sent" forever.
     void markFailed(const std::string& id, const std::string& why) {
@@ -84,7 +93,10 @@ class ClientApp : public FIX::Application, public FIX::MessageCracker {
     }
 
 public:
-    explicit ClientApp(const FIX::SessionSettings& s) : settings_(s) {}
+    //explicit ClientApp(const FIX::SessionSettings& s) : settings_(s) {}
+    ClientApp(const FIX::SessionSettings& s, const std::string& logPath)
+        : settings_(s), log_(logPath) {
+    }
 
     // ------------------------------------------------------------------
     // FIX::Application callbacks (run on QuickFIX threads)
@@ -95,18 +107,21 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         sid_ = s;
         loggedOn_ = true;
+        log_.write("EVENT", s.toString(), "logon");
         std::cout << "\n[Logon] " << s << "\n> " << std::flush;
     }
 
     void onLogout(const FIX::SessionID& s) override {
         std::lock_guard<std::mutex> lk(mtx_);
         loggedOn_ = false;
+        log_.write("EVENT", s.toString(), "logout");
         std::cout << "\n[Logout] " << s << "\n> " << std::flush;
     }
 
-    // Day 3: called just before an ADMIN message is sent.
+    // called just before an ADMIN message is sent.
     // For a Logon (35=A) we add Username (553) and Password (554).
     void toAdmin(FIX::Message& message, const FIX::SessionID& sid) override {
+        log_.write("OUT-ADM", sid.toString(), EventLog::summary(message));
         FIX::MsgType msgType;
         message.getHeader().getField(msgType);
         if (msgType.getValue() == FIX::MsgType_Logon) {
@@ -117,11 +132,17 @@ public:
     }
 
     // Incoming admin messages. Nothing to do on the client side yet.
-    void fromAdmin(const FIX::Message&, const FIX::SessionID&) override {}
-
+    void fromAdmin(const FIX::Message& m, const FIX::SessionID& sid) override {
+        log_.write("IN-ADM", sid.toString(), EventLog::summary(m));
+    }
     // Business messages. toApp could veto stale orders later (DoNotSend).
-    void toApp(FIX::Message&, const FIX::SessionID&) override {}
-    void fromApp(const FIX::Message& m, const FIX::SessionID& s) override { crack(m, s); }
+    void toApp(FIX::Message& m, const FIX::SessionID& sid) override {
+        log_.write("OUT", sid.toString(), EventLog::summary(m));
+    }
+    void fromApp(const FIX::Message& m, const FIX::SessionID& sid) override {
+        log_.write("IN", sid.toString(), EventLog::summary(m));
+        crack(m, sid);
+    }
 
     // ------------------------------------------------------------------
     // Incoming business messages
@@ -140,11 +161,15 @@ public:
             auto it = orders_.find(cl.getValue());
             if (it != orders_.end()) {
                 it->second.status = statusText(st.getValue());
+                //log_.write("STATE", "", cl.getValue() + " -> " + statusText(st.getValue()) +
+                  //  " cum=" + std::to_string(cq.getValue()));
+                log_.write("STATE", "", cl.getValue() + " -> " + statusText(st.getValue()) +
+                    " cum=" + num(cq.getValue()));
                 it->second.cumQty = cq.getValue();
             }
         }
         std::cout << "\n[ExecReport] " << cl.getValue() << " -> " << statusText(st.getValue())
-            << " cumQty=" << cq.getValue() << "\n  " << pretty(er.toString()) << "\n> " << std::flush;
+            << " cumQty=" << num(cq.getValue()) << "\n  " << pretty(er.toString()) << "\n> " << std::flush;
     }
 
     void onMessage(const FIX44::OrderCancelReject& r, const FIX::SessionID&) override {
@@ -179,6 +204,7 @@ public:
             FIX::OrdType(limit ? FIX::OrdType_LIMIT : FIX::OrdType_MARKET));
         order.set(FIX::Symbol(sym));
         order.set(FIX::OrderQty(qty));
+        log_.write("ORDER", "", id + " " + sym + " qty=" + num(qty)); // std::to_string(qty));
         if (limit) {
             order.set(FIX::Price(price));
             order.set(FIX::TimeInForce(FIX::TimeInForce_DAY));
@@ -252,7 +278,12 @@ static void help() {
 int main(int argc, char** argv) {
     try {
         FIX::SessionSettings settings(argc > 1 ? argv[1] : "initiator.cfg");
-        ClientApp app(settings);                    // Day 3: app needs the settings
+        const FIX::Dictionary& defaults = settings.get();   // the [DEFAULT] section
+        std::string appLog = defaults.has("AppLogFile")
+            ? defaults.getString("AppLogFile") : "app_initiator.log";
+        ClientApp app(settings, appLog);         // app needs the settings
+
+        //ClientApp app(settings);                    
         FIX::FileStoreFactory store(settings);
         FIX::FileLogFactory log(settings);
         FIX::SocketInitiator initiator(app, store, settings, log);

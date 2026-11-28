@@ -1,16 +1,14 @@
 // ============================================================================
-// acceptor.cpp  -  Day 3 version (the simulated exchange)
-//   * Day 3: checks Username/Password on Logon in fromAdmin()
-//   * error handling: failures while processing an order produce a visible
-//     reject (ExecutionReport 150=8, 39=8) instead of silence
-//   * test hook: an order for symbol FAIL triggers the error path
+// acceptor.cpp  -  Day 5 version (the simulated exchange)
+//   * Day 3: Username/Password check in fromAdmin()
+//   * error handling: failures produce a visible reject
+//   * Day 5: every callback writes one line to app_acceptor.log (EventLog.h)
+//
+// Search for "// DAY 5" to see every line that was added today.
 //
 // Config needed in acceptor.cfg ([SESSION] block):
 //   ExpectedUsername=demo_user
 //   ExpectedPassword=demo_pass
-//
-// Still NOT handled (Week 2): cancel/replace, partial fills, duplicate
-// ClOrdID check, market prices, persistent OrderID/ExecID.
 // ============================================================================
 
 #include "quickfix/Application.h"
@@ -21,29 +19,47 @@
 #include "quickfix/SessionSettings.h"
 #include "quickfix/fix44/NewOrderSingle.h"
 #include "quickfix/fix44/ExecutionReport.h"
+#include "EventLog.h"                                  // DAY 5
 #include <iostream>
 #include <stdexcept>
 #include <string>
 
 class ExecApp : public FIX::Application, public FIX::MessageCracker {
-    int id_ = 0;                              // source of OrderID / ExecID numbers
-    const FIX::SessionSettings& settings_;    // used by fromAdmin() for credentials
+    int id_ = 0;
+    const FIX::SessionSettings& settings_;
+    EventLog log_;     //{ "app_acceptor.log" };                 
 
 public:
-    explicit ExecApp(const FIX::SessionSettings& s) : settings_(s) {}
+    //explicit ExecApp(const FIX::SessionSettings& s) : settings_(s) {}
+    ExecApp(const FIX::SessionSettings& s, const std::string& logPath)
+        : settings_(s), log_(logPath) {
+    }
 
     // ------------------------------------------------------------------
-    // FIX::Application callbacks (all run on QuickFIX threads)
+    // FIX::Application callbacks
     // ------------------------------------------------------------------
     void onCreate(const FIX::SessionID&) override {}
-    void onLogon(const FIX::SessionID& s) override { std::cout << "Logon: " << s << "\n"; }
-    void onLogout(const FIX::SessionID& s) override { std::cout << "Logout: " << s << "\n"; }
-    void toAdmin(FIX::Message&, const FIX::SessionID&) override {}
 
-    // Day 3: called for every incoming ADMIN message. We only check Logon.
-    // Throwing FIX::RejectLogon makes QuickFIX send a Logout carrying our
-    // text (tag 58) and disconnect. Do NOT swallow this exception.
+    void onLogon(const FIX::SessionID& s) override {
+        log_.write("EVENT", s.toString(), "logon");    // DAY 5
+        std::cout << "Logon: " << s << "\n";
+    }
+
+    void onLogout(const FIX::SessionID& s) override {
+        log_.write("EVENT", s.toString(), "logout");   // DAY 5
+        std::cout << "Logout: " << s << "\n";
+    }
+
+    // Outgoing admin messages (our Logon reply, Heartbeats, Logout ...)
+    void toAdmin(FIX::Message& m, const FIX::SessionID& sid) override {
+        log_.write("OUT-ADM", sid.toString(), EventLog::summary(m));   // DAY 5
+    }
+
+    // Incoming admin messages. The log line comes FIRST, so a logon that is
+    // rejected below still leaves a trace in the log.
     void fromAdmin(const FIX::Message& message, const FIX::SessionID& sid) override {
+        log_.write("IN-ADM", sid.toString(), EventLog::summary(message)); // DAY 5
+
         FIX::MsgType msgType;
         message.getHeader().getField(msgType);
         if (msgType.getValue() != FIX::MsgType_Logon) return;
@@ -55,25 +71,29 @@ public:
             ? message.getField(FIX::FIELD::Password) : "";
         if (user != d.getString("ExpectedUsername") ||
             pass != d.getString("ExpectedPassword")) {
+            log_.write("EVENT", sid.toString(), "logon REJECTED: bad credentials"); // DAY 5
             std::cout << "Rejecting logon from " << sid << " (bad credentials)\n";
             throw FIX::RejectLogon("Invalid username or password");
         }
     }
 
-    void toApp(FIX::Message&, const FIX::SessionID&) override {}
+    // Outgoing business message (our ExecutionReports).
+    // Later (Week 3) this is where a PossDup guard goes.
+    void toApp(FIX::Message& m, const FIX::SessionID& sid) override {
+        log_.write("OUT", sid.toString(), EventLog::summary(m));       // DAY 5
+    }
 
-    // Business messages: crack() reads tag 35 and calls the matching onMessage().
-    // A type we do not override (e.g. cancel 35=F) makes crack() throw
-    // UnsupportedMessageType, and QuickFIX answers with a 35=j reject.
-    void fromApp(const FIX::Message& m, const FIX::SessionID& s) override { crack(m, s); }
+    // Incoming business message: log it, then route it with crack().
+    void fromApp(const FIX::Message& m, const FIX::SessionID& sid) override {
+        log_.write("IN", sid.toString(), EventLog::summary(m));        // DAY 5
+        crack(m, sid);
+    }
 
     // ------------------------------------------------------------------
     // 35=D NewOrderSingle
     // ------------------------------------------------------------------
     void onMessage(const FIX44::NewOrderSingle& o, const FIX::SessionID& s) override {
-        // 1) Read the fields. A missing required tag throws FieldNotFound.
-        //    We deliberately do NOT catch it: QuickFIX then sends a Reject
-        //    (35=3) telling the client which tag is missing.
+        // Missing required tags throw FieldNotFound; QuickFIX sends the Reject.
         FIX::ClOrdID clOrdID;
         FIX::Symbol symbol;
         FIX::Side side;
@@ -87,43 +107,40 @@ public:
 
         std::cout << "Order received: " << o.toString() << "\n";
 
-        // 2) Our own processing. Any unexpected failure here must produce a
-        //    visible answer for the client, never silence.
         try {
-            // Test hook: send "buy FAIL 10 5" to exercise the error path.
-            if (symbol.getValue() == "FAIL")
+            if (symbol.getValue() == "FAIL")           // test hook: "buy FAIL 10 5"
                 throw std::runtime_error("simulated failure (test hook)");
 
-            int n = ++id_;                          // increment ONCE, reuse the number
+            int n = ++id_;
             FIX44::ExecutionReport er(
-                FIX::OrderID(std::to_string(n)),    // 37
-                FIX::ExecID(std::to_string(n)),     // 17
-                FIX::ExecType(FIX::ExecType_TRADE), // 150 = F, a fill
-                FIX::OrdStatus(FIX::OrdStatus_FILLED), // 39 = 2
+                FIX::OrderID(std::to_string(n)),
+                FIX::ExecID(std::to_string(n)),
+                FIX::ExecType(FIX::ExecType_TRADE),
+                FIX::OrdStatus(FIX::OrdStatus_FILLED),
                 side,
-                FIX::LeavesQty(0),                  // 151
-                FIX::CumQty(qty),                   // 14
-                FIX::AvgPx(price));                 // 6
+                FIX::LeavesQty(0),
+                FIX::CumQty(qty),
+                FIX::AvgPx(price));
             er.set(clOrdID);
             er.set(symbol);
             er.set(qty);
-            er.set(FIX::LastQty(qty));              // 32
-            er.set(FIX::LastPx(price));             // 31
+            er.set(FIX::LastQty(qty));
+            er.set(FIX::LastPx(price));
             FIX::Session::sendToTarget(er, s);
+
+            log_.write("STATE", s.toString(), clOrdID.getValue() + " -> Filled");  // DAY 5
         }
         catch (const std::exception& e) {
             std::cerr << "Order " << clOrdID.getValue() << " failed: " << e.what() << "\n";
+            log_.write("ERROR", s.toString(), clOrdID.getValue() + " " + e.what()); // DAY 5
 
-            // Tell the client: ExecutionReport with ExecType=Rejected, OrdStatus=Rejected,
-            // and the reason in Text (58). This sending is itself guarded, because
-            // an exception escaping a catch block would be worse than the first one.
             try {
                 int n = ++id_;
                 FIX44::ExecutionReport rej(
                     FIX::OrderID(std::to_string(n)),
                     FIX::ExecID(std::to_string(n)),
-                    FIX::ExecType(FIX::ExecType_REJECTED),     // 150 = 8
-                    FIX::OrdStatus(FIX::OrdStatus_REJECTED),   // 39 = 8
+                    FIX::ExecType(FIX::ExecType_REJECTED),
+                    FIX::OrdStatus(FIX::OrdStatus_REJECTED),
                     side,
                     FIX::LeavesQty(0),
                     FIX::CumQty(0),
@@ -131,12 +148,14 @@ public:
                 rej.set(clOrdID);
                 rej.set(symbol);
                 rej.set(qty);
-                rej.set(FIX::Text(e.what()));                  // 58
+                rej.set(FIX::Text(e.what()));
                 FIX::Session::sendToTarget(rej, s);
             }
             catch (const std::exception& e2) {
                 std::cerr << "Could not send reject for " << clOrdID.getValue()
                     << ": " << e2.what() << "\n";
+                log_.write("ERROR", s.toString(),
+                    "reject send failed for " + clOrdID.getValue() + ": " + e2.what()); // DAY 5
             }
         }
     }
@@ -145,7 +164,12 @@ public:
 int main(int argc, char** argv) {
     try {
         FIX::SessionSettings settings(argc > 1 ? argv[1] : "acceptor.cfg");
-        ExecApp app(settings);                      // Day 3: app needs the settings
+        const FIX::Dictionary& defaults = settings.get();   // the [DEFAULT] section
+        std::string appLog = defaults.has("AppLogFile")
+            ? defaults.getString("AppLogFile") : "app_acceptor.log";
+        ExecApp app(settings, appLog);
+
+        //ExecApp app(settings);
         FIX::FileStoreFactory store(settings);
         FIX::FileLogFactory log(settings);
         FIX::SocketAcceptor acceptor(app, store, settings, log);
